@@ -74,3 +74,120 @@ ensamblaje externo — ninguna clase existente (`ReportFactoryRegistry`,
 `ReportExportService`, ni las clases de PDF/Excel/HTML) se modifica. El
 proyecto demuestra esto en `Main.java`: el formato CSV se registra y se usa
 sin tocar una sola línea de `ReportFactoryRegistry.java`.
+
+### Decisión 3 — Builder vs. constructor telescópico vs. setters (Parte 2)
+
+**Patrón elegido: Builder** (`ExportConfig.Builder`), descartando las otras
+dos opciones de la tabla del enunciado.
+
+**Por qué se descartó el constructor con 9 parámetros:** con `format` más 8
+parámetros opcionales (varios `String` y `boolean` consecutivos), el cliente
+tendría que recordar el orden exacto de los argumentos. Como varios
+parámetros comparten tipo (`pageSize`, `orientation`, `locale`,
+`watermarkText` son todos `String`; `includeLogo` y `compress` son ambos
+`boolean`), es trivial invertir dos argumentos sin que el compilador lo
+detecte — un error silencioso que solo aparecería en producción.
+
+**Por qué se descartaron los constructores sobrecargados:** con 8 parámetros
+opcionales, el número de combinaciones razonables (¿configuración con
+marca de agua pero sin compresión? ¿con compresión pero sin logo?) crece
+rápidamente. Cubrir siquiera las combinaciones más comunes requeriría media
+docena de constructores casi idénticos, difíciles de diferenciar a simple
+vista y difíciles de mantener cuando se agregue un noveno parámetro.
+
+**Por qué se descartó la clase mutable con setters sueltos:** con setters
+independientes, `ExportConfig` puede quedar en un estado a medio configurar
+en cualquier punto del programa, y no existe un lugar único donde validar
+que la combinación de valores sea consistente. El caso concreto que el
+proyecto valida es exactamente ese: pedir `compress=true` sin haber indicado
+`outputPath` no tiene sentido (no se puede comprimir un resultado que vive
+solo en memoria), pero con setters sueltos esa inconsistencia solo se
+detectaría —si acaso— en el momento de usar la configuración, no en el
+momento de construirla.
+
+**Cómo resuelve Builder los tres problemas:** el constructor de
+`ExportConfig.Builder` solo exige `format` (el único parámetro obligatorio);
+los demás se configuran con métodos encadenables autodescriptivos
+(`.pageSize(...)`, `.compress(...)`), eliminando la ambigüedad posicional.
+El objeto `ExportConfig` es inmutable una vez construido (todos sus campos
+son `final`), así que nunca existe un `ExportConfig` a medio configurar. Y
+`build()` centraliza la validación de consistencia — el proyecto demuestra
+en `Main.java` que `new ExportConfig.Builder("html").compress(true).build()`
+lanza `IllegalStateException` con un mensaje descriptivo, sin haber llegado
+nunca a construir un objeto inválido.
+
+### Decisión 4 — ¿ReportFactoryRegistry necesita ser Singleton? (Parte 2)
+
+**Conclusión: NO conviene convertir `ReportFactoryRegistry` en Singleton clásico.**
+
+**Justificación, con base en los cuatro criterios de la tabla del enunciado:**
+
+- **Identidad de objeto:** en este proyecto nada necesita pasar el registro
+  como un objeto — no se sustituye por polimorfismo, no se inyecta por
+  constructor y no se mockea en pruebas unitarias como colaborador de otra
+  clase. `ReportExportService` invoca directamente los métodos estáticos
+  `ReportFactoryRegistry.resolve(...)`. Como en la Pregunta 1(a) del
+  pre-contenido, la necesidad de sustituir una dependencia en pruebas es
+  justamente lo que empujaría hacia inyectar un objeto en vez de depender
+  de un Singleton — y esa necesidad no está presente aquí.
+- **Inicialización costosa:** el bloque `static { ... }` de
+  `ReportFactoryRegistry` solo llena un `Map` con tres entradas (`pdf`,
+  `excel`, `html`); no hay lectura de archivos ni apertura de conexiones que
+  se beneficie de una inicialización perezosa. El *classloading* ya resuelve
+  esto sin costo relevante, a diferencia del argumento típico a favor de
+  Singleton con carga diferida.
+- **Fuente única de verdad:** el propio campo `private static final Map<...>`
+  ya garantiza, por las reglas del *classloading* de la JVM, que existe un
+  único registro compartido durante toda la ejecución. Agregar la maquinaria
+  de Singleton (constructor privado con guardas adicionales, método
+  `getInstance()`, y eventual sincronización de doble verificación como la
+  del `SessionManager` de la Pregunta 2 del pre-contenido) no aportaría una
+  garantía de unicidad que el `Map` estático no tenga ya — solo ceremonia
+  adicional.
+- **Escenarios futuros razonables:** si el sistema evolucionara hacia una
+  plataforma multi-institución donde cada institución necesitara su propio
+  conjunto de formatos habilitados (por ejemplo, una institución que no
+  ofrece exportación a Excel), un Singleton clásico **impediría** ese
+  escenario por diseño, porque fuerza exactamente una instancia para todo el
+  proceso. Ese es el mismo problema estructural identificado en la Pregunta
+  2(b) del pre-contenido con `SessionManager`: Singleton solo garantiza
+  unicidad dentro de un alcance fijo, y ese alcance puede dejar de ser el
+  correcto cuando cambian los requisitos.
+
+En síntesis, `ReportFactoryRegistry` ya cumple el objetivo de un registro
+único compartido con una clase final de solo miembros estáticos y
+constructor privado — una clase no instanciable, no un Singleton clásico.
+Convertirla en Singleton agregaría maquinaria sin resolver ningún problema
+real de este proyecto, tal como advierte la Guía Teórica en la sección sobre
+cuándo no usar Singleton, y tal como se concluyó también para
+`ConfigManager` en la Pregunta 1(c) del pre-contenido: el "antipatrón" no
+está en el mecanismo del Singleton en sí, sino en aplicarlo donde ya existe
+otra garantía de unicidad suficiente.
+
+## Herramientas utilizadas
+
+- Java 17, Apache Maven, VS Code, Git, GitHub
+
+## Conclusiones
+
+Elegir entre Factory Method y Abstract Factory dejó de ser una decisión de
+"cuál patrón conozco mejor" para convertirse en una lectura literal de la
+estructura del problema: la restricción de que cuerpo y encabezado nunca
+pueden mezclarse entre formatos es, en sí misma, la definición de una
+familia de productos relacionados, y ese hecho —no una preferencia personal—
+es lo que descarta Factory Method. De forma simétrica, evaluar la necesidad
+de Singleton para `ReportFactoryRegistry` mostró que "los registros
+centrales siempre son Singleton" es un hábito, no un criterio: los cuatro
+criterios objetivos (identidad de objeto, costo de inicialización, fuente
+única de verdad, escenarios futuros) apuntaron los cuatro en la misma
+dirección, y ninguno justificaba la maquinaria adicional. El Builder de
+`ExportConfig` terminó de mostrar que un mismo patrón puede resolver a la
+vez un problema de legibilidad (evitar el constructor telescópico) y un
+problema de correctitud (centralizar la validación de estados
+inconsistentes en un único punto, `build()`), algo que ninguna de las
+alternativas descartadas lograba por separado. El aprendizaje más amplio de
+ambas unidades es que un patrón de diseño no se "aplica" porque el problema
+se parezca superficialmente a un ejemplo conocido, sino porque responde a
+una señal concreta y verificable en la estructura del problema — y esa señal
+también determina, con la misma disciplina, cuándo un patrón *no* debe
+aplicarse.
